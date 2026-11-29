@@ -928,11 +928,6 @@ async fn socks5_handshake(tcp: &mut tokio::net::TcpStream) -> std::io::Result<(S
     if req[0] != VER {
         return Err(invalid("not SOCKS5"));
     }
-    if req[1] != CMD_CONNECT {
-        // Reply before giving up so the client sees a refusal, not a hang.
-        let _ = socks5_reply(tcp, REP_CMD_UNSUPPORTED).await;
-        return Err(invalid("only CONNECT is supported"));
-    }
 
     let host = match req[3] {
         ATYP_V4 => {
@@ -964,6 +959,16 @@ async fn socks5_handshake(tcp: &mut tokio::net::TcpStream) -> std::io::Result<(S
     let mut port = [0u8; 2];
     tcp.read_exact(&mut port).await?;
     let port = u16::from_be_bytes(port);
+
+    // The command is checked only now, with the whole request consumed:
+    // closing a socket that still has unread bytes makes the kernel send RST
+    // instead of FIN, and the RST can discard the refusal before the client
+    // reads it.
+    if req[1] != CMD_CONNECT {
+        // Reply before giving up so the client sees a refusal, not a hang.
+        let _ = socks5_reply(tcp, REP_CMD_UNSUPPORTED).await;
+        return Err(invalid("only CONNECT is supported"));
+    }
 
     // Success is reported before the tunnel exists. Opening the channel first
     // would be more truthful, but it also needs the writer lock, and holding

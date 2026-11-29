@@ -235,6 +235,12 @@ const STRINGS = {
   'wf.vars.add': { ja: '変数を追加', en: 'Add variable' },
   'wf.vars.remove': { ja: 'この変数を削除', en: 'Remove this variable' },
   'wf.vars.saved': { ja: '共通変数を保存しました', en: 'Shared variables saved' },
+  'wf.include.hint': { ja: '他のワークフローの呼び出し: {{>名前}} でそのコマンドを展開 · {{>グループ/名前}} 同名があるときはグループ付きで指定 · {{>名前|key=値,key2=値}} 呼び出し先の {{key}} を固定値に置換 (その他のプレースホルダは同名なら 1 つの入力に統合)。ワークフローの名前を変えると参照は切れます', en: 'Call another workflow: {{>Name}} inlines its command · {{>Group/Name}} when names collide, add the group · {{>Name|key=value,key2=value}} pins the callee\'s {{key}} placeholders (the rest merge into one prompt per name). Renaming a workflow breaks references to it' },
+  'wf.include.notFound': { ja: 'ワークフロー「{name}」が見つかりません', en: 'Workflow "{name}" not found' },
+  'wf.include.ambiguous': { ja: 'ワークフロー名「{name}」が複数あります。{{>グループ/名前}} の形で指定してください', en: 'Workflow name "{name}" is ambiguous. Use {{>Group/Name}}' },
+  'wf.include.cycle': { ja: 'ワークフローが循環しています: {chain}', en: 'Workflow include cycle: {chain}' },
+  'wf.include.depth': { ja: 'ワークフローの呼び出しが深すぎます (最大 8 段): {chain}', en: 'Workflows nested too deeply (max 8): {chain}' },
+  'wf.include.badArg': { ja: '引数「{name}」は key=値 の形式で指定してください', en: 'Argument "{name}" must be key=value' },
   'wf.vars.loadFailed': { ja: '共通変数の読み込みに失敗: {e}', en: 'Failed to load shared variables: {e}' },
   'wf.vars.hint': { ja: '共通変数 (入力なしで自動展開): {names}', en: 'Shared variables (filled without prompting): {names}' },
   'wf.vars.hint.none': { ja: '共通変数 {{@名前}} は未定義です。ワークフロー画面の「共通変数」から追加できます。', en: 'No shared variables ({{@name}}) yet. Add some from "Shared variables" in the Workflows panel.' },
@@ -3366,7 +3372,16 @@ function saveAsWorkflow(command) {
  * built-ins and shared variables. Resolves to the finished command, or null
  * when the user cancelled the prompt. */
 async function resolveWorkflowCommand(w) {
-  const placeholders = await invoke('workflow_placeholders', { command: w.command });
+  // `{{>Name}}` includes are inlined first, so everything below (prompts,
+  // built-ins, shared variables) sees one flat template.
+  let command;
+  try {
+    command = await invoke('expand_workflow', { command: w.command });
+  } catch (e) {
+    toast(includeErrorMessage(e), true);
+    return null;
+  }
+  const placeholders = await invoke('workflow_placeholders', { command });
   let values = {};
   if (placeholders.length) {
     values = await promptPlaceholders(w, placeholders);
@@ -3376,10 +3391,18 @@ async function resolveWorkflowCommand(w) {
   // UI (the focused thread, its host, the clock, the clipboard). Only the
   // ones the template names are computed, so a template that never mentions
   // {{$clipboard}} never reads the clipboard.
-  const builtins = await invoke('workflow_builtins', { command: w.command });
+  const builtins = await invoke('workflow_builtins', { command });
   if (builtins.length) values = { ...(await builtinValues(builtins)), ...values };
   // `{{@NAME}}` shared variables are added by the backend from the store.
-  return invoke('fill_workflow', { command: w.command, values });
+  return invoke('fill_workflow', { command, values });
+}
+
+/** Translated message for a structured `expand_workflow` error. */
+function includeErrorMessage(e) {
+  if (e && typeof e === 'object' && STRINGS[`wf.include.${e.kind}`]) {
+    return tr(`wf.include.${e.kind}`, e);
+  }
+  return String((e && e.message) || e);
 }
 
 /** Sends the filled command to the focused pane's thread. */
@@ -3396,7 +3419,7 @@ async function copyWorkflowCommand(w, btn) {
   try {
     const filled = await resolveWorkflowCommand(w);
     if (filled === null) return; // cancelled
-    await navigator.clipboard.writeText(filled);
+    await writeClipboardText(filled);
   } catch (e) {
     toast(tr('toast.copyFailed', { e }), true);
     return;
@@ -3433,7 +3456,7 @@ async function builtinValues(names) {
       case '$timestamp': v = String(Math.floor(now.getTime() / 1000)); break;
       case '$selection': v = thread?.term?.getSelection?.() || ''; break;
       case '$clipboard':
-        try { v = await navigator.clipboard.readText(); } catch { v = ''; }
+        try { v = await readClipboardText(); } catch { v = ''; }
         break;
       default: v = '';
     }
@@ -3461,6 +3484,7 @@ function editWorkflow(w) {
       fieldSection(tr('wf.section.command')),
       fieldTextarea(tr('wf.field.template'), 'command', w?.command || '', { required: true }),
       fieldNote(tr('wf.builtins.hint')),
+      fieldNote(tr('wf.include.hint')),
       fieldNote(state.workflowVars.length
         ? tr('wf.vars.hint', { names: state.workflowVars.map((v) => `{{@${v.name}}}`).join(' ') })
         : tr('wf.vars.hint.none')),
@@ -3942,7 +3966,7 @@ function showGeneratedKey(g) {
       className: 'ghost-btn',
       onClick: async ({ setStatus }) => {
         try {
-          await navigator.clipboard.writeText(g.public_key);
+          await writeClipboardText(g.public_key);
           setStatus(tr('host.keygen.copied'), 'ok');
         } catch (e) {
           setStatus(String(e), 'err');
@@ -5146,7 +5170,7 @@ function openAiResult(s) {
       label: tr('ai.result.copy'),
       onClick: async ({ values }) => {
         try {
-          await navigator.clipboard.writeText(values.command.trim());
+          await writeClipboardText(values.command.trim());
           toast(tr('ai.result.copied'));
         } catch (e) {
           toast(String(e), true);
@@ -5303,7 +5327,7 @@ function runningServerCard(info) {
   li.querySelector('.srv-open').addEventListener('click', () => openServer(info));
   li.querySelector('.srv-copy').addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(info.url);
+      await writeClipboardText(info.url);
       toast(tr('srv.copied'));
     } catch (e) {
       toast(String(e), true);
@@ -7434,7 +7458,7 @@ function pathSection(path, remote) {
 
   add(tr('path.copy'), 'copy', async () => {
     try {
-      await navigator.clipboard.writeText(path);
+      await writeClipboardText(path);
       toast(tr('path.copied'));
     } catch (e) {
       toast(tr('toast.copyFailed', { e }), true);
@@ -7505,6 +7529,9 @@ function pathFromSelection(term) {
  * the menu above rather than acting immediately: "copy" and "reveal" are both
  * plausible intents, and picking one for the user gets it wrong half the
  * time. */
+/** The path link the pointer is over, per terminal (set by xterm hover/leave). */
+const hoveredPaths = new WeakMap();
+
 function registerPathLinks(term, remote) {
   term.registerLinkProvider({
     provideLinks(bufferLineNumber, callback) {
@@ -7524,7 +7551,15 @@ function registerPathLinks(term, remote) {
           end: { x: h.end, y: bufferLineNumber },
         },
         text: h.text,
+        // Remembered so a right-click on a hovered path opens the path menu
+        // instead of the copy/paste action (see the #terminals contextmenu).
+        hover: () => hoveredPaths.set(term, h.text),
+        leave: () => hoveredPaths.delete(term),
         activate: (ev) => {
+          // xterm activates links on mouseup of *any* button. A right-click is
+          // the contextmenu handler's business; acting here as well would open
+          // this menu and then paste the clipboard into the shell.
+          if (ev.button !== 0) return;
           ev.preventDefault();
           openPathMenu(ev.clientX, ev.clientY, h.text, remote);
         },
@@ -7704,7 +7739,11 @@ $('#terminals').addEventListener('contextmenu', async (ev) => {
   // Shift+right-click always opens the menu so it stays reachable.
   if (thread && !ev.shiftKey && rightClickMode() === 'copy_paste') {
     if (thread.term.hasSelection()) copyFocusedSelection({ clear: true });
-    else pasteIntoFocused();
+    // Over a path link the right-click means the path, not "paste here":
+    // pasting the clipboard into the shell would be a surprise.
+    else if (hoveredPaths.get(thread.term)) {
+      openPathMenu(ev.clientX, ev.clientY, hoveredPaths.get(thread.term), thread.kind === 'ssh');
+    } else pasteIntoFocused();
     return;
   }
   const path = thread
@@ -7908,15 +7947,14 @@ window.addEventListener('keydown', (ev) => {
     ev.preventDefault();
     palette.open ? closePalette() : openPalette();
   } else if (IS_MAC && plainMod && key === 'c' && !isAppTextEntry(ev.target)) {
-    // Only claim ⌘C when there is a terminal selection to copy; otherwise let
-    // the webview's own handling (and the native Edit menu) have it.
-    if (focusedThread()?.term.getSelection()) {
-      ev.preventDefault();
-      copyFocusedSelection();
-    }
+    // Deliberately a no-op: no preventDefault, no clipboard call. The native
+    // Edit-menu copy: fires next and surfaces as a DOM `copy` event, handled in
+    // the copy & paste section below. Cancelling the key here would cancel that
+    // menu action. The branch stays so later branches (the workflow
+    // shortcut fallback) don't also see ⌘C.
   } else if (IS_MAC && plainMod && key === 'v' && !isAppTextEntry(ev.target)) {
-    ev.preventDefault();
-    pasteIntoFocused();
+    // Same as ⌘C: the native paste: fires a DOM `paste` event whose
+    // clipboardData we read below — no permission callout, unlike readText().
   } else if (!IS_MAC && !palette.open && !modalCtx && !shortcutsOverlay.open
              && !isAppTextEntry(ev.target) && ev.target?.closest?.('.term-host')
              && !workflowForShortcut(ev)
@@ -8008,11 +8046,51 @@ async function copyFocusedSelection({ clear = false } = {}) {
   // right-click), which is also the cue that the copy happened.
   if (clear) thread.term.clearSelection();
   try {
-    await navigator.clipboard.writeText(sel);
+    await writeClipboardText(sel);
     toast(tr('toast.copied'));
   } catch (e) {
     toast(tr('toast.copyFailed', { e }), true);
   }
+}
+
+/* Clipboard access goes through tauri-plugin-clipboard-manager first:
+ * WKWebView refuses navigator.clipboard.readText/writeText outside a trusted
+ * context (the built macOS app's tauri:// page), so the web API is only a
+ * fallback (dev server, or if the plugin call fails). For writes the last
+ * resort is the legacy execCommand('copy') path through a throwaway textarea. */
+async function writeClipboardText(text) {
+  try {
+    await invoke('plugin:clipboard-manager|write_text', { text });
+    return;
+  } catch (_) { /* fall through to the web API */ }
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('clipboard API unavailable');
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch (_) { /* fall through to the legacy path */ }
+  const prev = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.appendChild(ta);
+  try {
+    ta.select();
+    if (!document.execCommand('copy')) throw new Error('execCommand copy failed');
+  } finally {
+    ta.remove();
+    // Removing the textarea drops focus; hand it back (the terminal's input).
+    if (prev && typeof prev.focus === 'function') prev.focus();
+  }
+}
+
+/* Counterpart of writeClipboardText. Throws only if both the plugin and the
+ * web API fail, so call sites keep their own error handling. */
+async function readClipboardText() {
+  try {
+    return (await invoke('plugin:clipboard-manager|read_text')) ?? '';
+  } catch (_) { /* fall through to the web API */ }
+  return (await navigator.clipboard.readText()) ?? '';
 }
 
 async function pasteIntoFocused() {
@@ -8020,11 +8098,15 @@ async function pasteIntoFocused() {
   if (!thread) return;
   let text;
   try {
-    text = await navigator.clipboard.readText();
+    text = await readClipboardText();
   } catch (e) {
     toast(tr('toast.pasteFailed', { e }), true);
     return;
   }
+  await pasteTextInto(thread, text);
+}
+
+async function pasteTextInto(thread, text) {
   if (!text) return;
   // Multi-line clipboard content can auto-run commands. Confirm first, and
   // route through term.paste() so bracketed-paste (\e[200~) wraps it when the
@@ -8035,6 +8117,32 @@ async function pasteIntoFocused() {
   }
   thread.term.paste(text);
   thread.term.focus();
+}
+
+/* macOS: ⌘C/⌘V go through the native Edit menu (copy: / paste:), which the
+ * webview turns into DOM copy/paste events whose clipboardData needs no
+ * permission. Capture phase + stopPropagation so xterm's own paste handler
+ * doesn't paste a second time. Windows/Linux keep the keydown path above. */
+if (IS_MAC) {
+  document.addEventListener('paste', (ev) => {
+    if (!ev.target?.closest?.('.term-host') || isAppTextEntry(ev.target)) return;
+    const thread = focusedThread();
+    if (!thread) return;
+    const text = ev.clipboardData?.getData('text/plain') || '';
+    ev.preventDefault();
+    ev.stopPropagation();
+    pasteTextInto(thread, text);
+  }, true);
+
+  document.addEventListener('copy', (ev) => {
+    if (!ev.target?.closest?.('.term-host') || isAppTextEntry(ev.target)) return;
+    const sel = focusedThread()?.term.getSelection();
+    if (!sel || !ev.clipboardData) return;
+    ev.clipboardData.setData('text/plain', sel);
+    ev.preventDefault();
+    ev.stopPropagation();
+    toast(tr('toast.copied'));
+  }, true);
 }
 
 /* ---------------- in-terminal search (Ctrl+Shift+F) ---------------- */
@@ -8271,7 +8379,7 @@ function renderBlockToolbar(term, blocks, block, exit) {
     el.querySelector('.copy').addEventListener('click', async (ev) => {
       ev.stopPropagation();
       try {
-        await navigator.clipboard.writeText(blockText(term, blocks, block));
+        await writeClipboardText(blockText(term, blocks, block));
         toast(tr('block.copied'));
       } catch (e) {
         toast(tr('toast.copyFailed', { e }), true);

@@ -32,6 +32,15 @@ tauri-plugin-process = "2"
 # Desktop notifications for long-running commands that finish while the
 # thread is hidden or the window is unfocused (see `notify` command).
 tauri-plugin-notification = "2"
+# System clipboard access from the webview. WKWebView refuses
+# navigator.clipboard readText/writeText on the built app's tauri:// page, so
+# the frontend routes clipboard reads/writes through this plugin instead.
+tauri-plugin-clipboard-manager = "2"
+
+# Detects an inherited RedirectionGuard at startup and restarts from Explorer
+# (src/redirection_guard.rs). Same version senju-core already pulls in.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [lib]
 name = "senju_term_lib"

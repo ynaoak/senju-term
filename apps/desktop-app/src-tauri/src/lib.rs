@@ -10,6 +10,8 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 
 use senju_core::distribution::{self, DistChannel};
 use senju_core::sessions::sftp;
+
+mod redirection_guard;
 use senju_core::session_log::{LogConfig, LoggingSink, SessionLogger};
 use senju_core::keygen::{GeneratedKey, PublicKeyInfo};
 use senju_core::known_hosts::KnownHostEntry;
@@ -1239,6 +1241,14 @@ fn read_workflows_file(path: String) -> CmdResult<Vec<Workflow>> {
     senju_core::share::from_export_json(&content)
 }
 
+/// Expands `{{>Name}}` includes (other workflows' templates) in a command.
+/// Runs before placeholders are listed or filled. The error is structured
+/// (`{ kind, name | chain }`) so the UI can show a translated message.
+#[tauri::command]
+fn expand_workflow(state: State<AppState>, command: String) -> Result<String, template::IncludeError> {
+    template::expand_workflow_includes(&command, &state.stores.list_workflows())
+}
+
 #[tauri::command]
 fn workflow_placeholders(command: String) -> Vec<template::Placeholder> {
     template::extract_placeholders(&command)
@@ -1680,6 +1690,11 @@ fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), Stri
 }
 
 pub fn run() {
+    // Before anything else: a copy started by the updater's installer inherits
+    // its RedirectionGuard, which breaks junctions (pnpm's node_modules) in
+    // every shell we spawn. Restart cleanly from Explorer in that case.
+    redirection_guard::relaunch_if_enforced();
+
     // Which channel this copy came from decides whether the app may update
     // itself. `bundle_type()` is the marker the Tauri bundler stamps into each
     // installer's copy of the binary, so it distinguishes an NSIS build from an
@@ -1691,7 +1706,10 @@ pub fn run() {
         // Native save/open dialogs for workflow export/import.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        // Clipboard read/write for the webview (navigator.clipboard is refused
+        // by WKWebView on the tauri:// scheme).
+        .plugin(tauri_plugin_clipboard_manager::init());
 
     // Registered only where in-app updates are permitted. Leaving the plugin
     // out of a Store or package-manager build is stronger than hiding the
@@ -1799,6 +1817,7 @@ pub fn run() {
             reorder_workflows,
             export_workflows,
             read_workflows_file,
+            expand_workflow,
             workflow_placeholders,
             fill_workflow,
             list_workflow_vars,

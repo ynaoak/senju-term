@@ -18,7 +18,9 @@ Outputs (all overwritten in place):
     src-tauri/icons/            32x32, 128x128, 128x128@2x, icon.png, .ico, .icns
     src-tauri/msstore/assets/   Square44x44Logo, Square150x150Logo, StoreLogo
     ui/assets/                  icon.png (the in-app titlebar mark)
-    ../web-lp/assets/           icon.png (header/OGP mark), favicon.ico
+    ../web-lp/favicon.ico       16/32/48, transparent-padded square (LP root: browsers
+                                and crawlers request /favicon.ico directly)
+    ../web-lp/assets/           icon.png (header/OGP mark), apple-touch-icon.png (180x180, opaque)
 """
 
 import argparse
@@ -35,7 +37,11 @@ REPO = os.path.join(DESKTOP, "..", "..")
 BRAND = os.path.join(REPO, "brand")
 ICONS_OUT = os.path.join(DESKTOP, "src-tauri", "icons")
 MSSTORE_OUT = os.path.join(DESKTOP, "src-tauri", "msstore", "assets")
-LP_OUT = os.path.join(REPO, "apps", "web-lp", "assets")
+LP_ROOT = os.path.join(REPO, "apps", "web-lp")
+LP_OUT = os.path.join(LP_ROOT, "assets")
+# The LP's own background; the apple-touch-icon is flattened onto it because iOS
+# fills transparency with black.
+LP_BG = (0x0D, 0x11, 0x17)
 # The desktop frontend is served from `ui/`, so the in-app titlebar mark has to
 # live there — the bundled `src-tauri/icons/` are for the OS, not the webview.
 UI_OUT = os.path.join(DESKTOP, "ui", "assets")
@@ -315,6 +321,31 @@ def pad_to_square(img):
     return Image(side, side, out)
 
 
+def flatten_with_margin(img, side, margin, bg):
+    """Fit `img` (aspect kept) into a `side` x `side` opaque square of colour
+    `bg`, leaving `margin` (a fraction of `side`) on every edge.
+
+    Used for the apple-touch-icon: iOS has no transparency there, so the mark is
+    composited onto the page background with straight-alpha "over".
+    """
+    inner = max(1, round(side * (1 - 2 * margin)))
+    k = inner / max(img.width, img.height)
+    w, h = max(1, round(img.width * k)), max(1, round(img.height * k))
+    small = resize(img, w, h)
+    out = bytearray(bytes(bg) + b"\xff") * (side * side)
+    ox, oy = (side - w) // 2, (side - h) // 2
+    for y in range(h):
+        for x in range(w):
+            s = (y * w + x) * 4
+            a = small.px[s + 3]
+            if not a:
+                continue
+            d = ((y + oy) * side + x + ox) * 4
+            for c in range(3):
+                out[d + c] = (small.px[s + c] * a + out[d + c] * (255 - a) + 127) // 255
+    return Image(side, side, out)
+
+
 def resize(img, tw, th):
     """Area-average resampling, done on premultiplied alpha.
 
@@ -433,8 +464,12 @@ def build_lp(source):
     )
     sq = pad_to_square(mark)
     write(
-        os.path.join(LP_OUT, "favicon.ico"),
+        os.path.join(LP_ROOT, "favicon.ico"),
         ico_bytes([(s, encode_png(resize(sq, s, s))) for s in (16, 32, 48)]),
+    )
+    write(
+        os.path.join(LP_OUT, "apple-touch-icon.png"),
+        encode_png(flatten_with_margin(mark, 180, 0.12, LP_BG)),
     )
 
 
@@ -496,6 +531,17 @@ def _self_test():
     assert (square.width, square.height) == (4, 4), (square.width, square.height)
     assert square.at(0, 0)[3] == 0 and square.at(0, 1)[3] == 255, "padding is off-centre"
 
+    # flatten_with_margin: opaque square, bg in the margin, "over" blend inside.
+    half = Image(2, 1, bytearray([255, 255, 255, 255, 255, 255, 255, 0]))
+    tile = flatten_with_margin(half, 100, 0.12, (0x0D, 0x11, 0x17))
+    assert (tile.width, tile.height) == (100, 100)
+    assert all(tile.px[i] == 255 for i in range(3, len(tile.px), 4)), "not opaque"
+    assert tuple(tile.at(0, 0)[:3]) == (0x0D, 0x11, 0x17), "margin is not bg"
+    assert tuple(tile.at(30, 50)[:3]) == (255, 255, 255), "opaque mark pixel lost"
+    assert tuple(tile.at(70, 50)[:3]) == (0x0D, 0x11, 0x17), "transparent half not bg"
+    blend = flatten_with_margin(Image(1, 1, bytearray([255, 255, 255, 128])), 10, 0.0, (0, 0, 0))
+    assert blend.at(5, 5)[:3] == bytes([128, 128, 128]), blend.at(5, 5)
+
     # Containers: ICO directory count/offsets and the ICNS length prefix.
     png32 = encode_png(resize(flat, 32, 32))
     png256 = encode_png(resize(flat, 256, 256))
@@ -525,7 +571,7 @@ def main():
     ap.add_argument("--app", default=os.path.join(BRAND, "app-icon.png"),
                     help="square app icon artwork (desktop + Microsoft Store)")
     ap.add_argument("--lp", default=os.path.join(BRAND, "lp-icon.png"),
-                    help="landing page mark (header logo + favicon)")
+                    help="landing page mark (header logo + favicon + apple-touch-icon)")
     ap.add_argument("--app-only", action="store_true")
     ap.add_argument("--lp-only", action="store_true")
     args = ap.parse_args()
