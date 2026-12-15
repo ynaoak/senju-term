@@ -7372,6 +7372,74 @@ function pathExtensionCandidates(line, hit) {
   return out;
 }
 
+/** The whole logical line that screen row `y` (0-based buffer row) belongs to.
+ *
+ * xterm soft-wraps a long line onto the next row and marks that row
+ * `isWrapped`; a path that hit the right edge therefore spans rows, and
+ * scanning one row at a time links only the part before the wrap. This joins
+ * the wrapped rows back together, capped at `maxRows` rows (centred on `y`, so
+ * the clicked row is always inside) to bound the work on a runaway line.
+ *
+ * Returns `{ text, cells }`: `cells[i]` is `{ x, y, w }` (0-based column, row
+ * and width in columns) for UTF-16 unit `text[i]`. Indexing by cell rather
+ * than assuming "string index == column" is what keeps hits right after
+ * double-width (CJK) characters, whose second column holds no text.
+ *
+ * Blank cells: inside a row they read as ' '. Trailing *empty* cells of a row
+ * that continues onto a wrapped row are dropped (xterm leaves one blank where a
+ * wide character did not fit), but a real ' ' is kept even there, since
+ * "My Docs" may wrap right at the space. The last row is trimmed of trailing
+ * blanks like `translateToString(true)`. */
+function logicalLineAt(buffer, y, maxRows = 64) {
+  if (!buffer.getLine(y)) return { text: '', cells: [] };
+  let first = y;
+  while (buffer.getLine(first)?.isWrapped && buffer.getLine(first - 1)) first--;
+  let last = y;
+  while (buffer.getLine(last + 1)?.isWrapped) last++;
+  if (last - first + 1 > maxRows) {
+    first = Math.max(first, Math.min(y - (maxRows >> 1), last - maxRows + 1));
+    last = first + maxRows - 1;
+  }
+  const nullCell = buffer.getNullCell?.();
+  let text = '';
+  const cells = [];
+  for (let r = first; r <= last; r++) {
+    const line = buffer.getLine(r);
+    const row = [];
+    for (let x = 0; x < line.length; x++) {
+      const cell = line.getCell(x, nullCell);
+      if (!cell) break;
+      const w = cell.getWidth();
+      if (w === 0) continue;
+      const chars = cell.getChars();
+      row.push({ chars, x, w });
+    }
+    // Trailing blanks: only genuinely empty cells survive a wrap; the last
+    // row loses real spaces too.
+    const isLast = r === last;
+    while (row.length && (row[row.length - 1].chars === '' || (isLast && row[row.length - 1].chars === ' '))) row.pop();
+    for (const c of row) {
+      const s = c.chars === '' ? ' ' : c.chars;
+      for (let k = 0; k < s.length; k++) {
+        text += s[k];
+        cells.push({ x: c.x, y: r, w: c.w });
+      }
+    }
+  }
+  return { text, cells };
+}
+
+/** xterm link range (1-based, inclusive) for the text span [start, end) of a
+ * logical line, which may begin and end on different rows. */
+function hitToRange(cells, start, end) {
+  const c0 = cells[start];
+  const c1 = cells[end - 1];
+  return {
+    start: { x: c0.x + 1, y: c0.y + 1 },
+    end: { x: c1.x + c1.w, y: c1.y + 1 },
+  };
+}
+
 /** Grows hits over plain spaces where the disk says the longer path exists.
  *
  * Local threads only: a remote thread's paths name files on the server, so a
@@ -7492,11 +7560,19 @@ async function pathAtPoint(thread, x, y) {
   const col = Math.floor((x - rect.left) / (rect.width / thread.term.cols));
   const buffer = thread.term.buffer.active;
   const row = Math.floor((y - rect.top) / (rect.height / thread.term.rows));
-  const line = buffer.getLine(buffer.viewportY + row);
-  if (!line) return '';
-  const text = line.translateToString(true);
+  const absRow = buffer.viewportY + row;
+  if (!buffer.getLine(absRow)) return '';
+  // The joined logical line, so a path soft-wrapped across rows is one hit; the
+  // pointer is matched by (column, row) cell, not by string offset.
+  const { text, cells } = logicalLineAt(buffer, absRow);
   const hits = await extendPathHits(text, findPathsInLine(text), thread.kind === 'ssh');
-  const hit = hits.find((h) => col >= h.start && col < h.end);
+  const hit = hits.find((h) => {
+    for (let i = h.start; i < h.end; i++) {
+      const c = cells[i];
+      if (c && c.y === absRow && c.x <= col && col < c.x + c.w) return true;
+    }
+    return false;
+  });
   return hit ? hit.text : '';
 }
 
@@ -7535,21 +7611,22 @@ const hoveredPaths = new WeakMap();
 function registerPathLinks(term, remote) {
   term.registerLinkProvider({
     provideLinks(bufferLineNumber, callback) {
-      const line = term.buffer.active.getLine(bufferLineNumber - 1);
-      if (!line) return callback(undefined);
-      // Wrapped lines are scanned as-is: joining them would need the whole
-      // logical row, and a path split across a wrap is rare enough that
-      // half-linking it is worse than not linking it.
-      const text = line.translateToString(true);
+      const buffer = term.buffer.active;
+      if (!buffer.getLine(bufferLineNumber - 1)) return callback(undefined);
+      // Scan the whole logical line (soft-wrapped rows joined), so a path that
+      // hit the right edge is one link rather than two stubs. xterm asks once
+      // per row, so each row keeps only the links that touch it.
+      const { text, cells } = logicalLineAt(buffer, bufferLineNumber - 1);
       const found = findPathsInLine(text);
       if (!found.length) return callback(undefined);
       // The disk check for spaced paths is async, so the callback fires later.
       extendPathHits(text, found, remote).then((hits) => callback(hits.map((h) => ({
-        // xterm ranges are 1-based and inclusive on both ends.
-        range: {
-          start: { x: h.start + 1, y: bufferLineNumber },
-          end: { x: h.end, y: bufferLineNumber },
-        },
+        h,
+        // xterm ranges are 1-based and inclusive on both ends, and may span rows.
+        range: hitToRange(cells, h.start, h.end),
+      })).filter((l) => l.range.start.y <= bufferLineNumber && bufferLineNumber <= l.range.end.y)
+        .map(({ h, range }) => ({
+        range,
         text: h.text,
         // Remembered so a right-click on a hovered path opens the path menu
         // instead of the copy/paste action (see the #terminals contextmenu).

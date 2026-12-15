@@ -33,8 +33,8 @@ if (from < 0 || to < 0 || to <= from) {
   );
   process.exit(1);
 }
-const { findPathsInLine, pathExtensionCandidates } = new Function(
-  `${appJs.slice(from, to)}; return { findPathsInLine, pathExtensionCandidates };`
+const { findPathsInLine, pathExtensionCandidates, logicalLineAt, hitToRange } = new Function(
+  `${appJs.slice(from, to)}; return { findPathsInLine, pathExtensionCandidates, logicalLineAt, hitToRange };`
 )();
 
 // `pathFromSelection` decides what the right-click menu acts on, and it sits
@@ -194,6 +194,98 @@ for (const [selection, want] of SELECTION_CASES) {
       `  FAIL selection ${JSON.stringify(selection)}\n       got  ${JSON.stringify(got)}\n       want ${JSON.stringify(want)}`
     );
   }
+}
+
+// Soft-wrapped rows: xterm marks a continuation row `isWrapped`, and a path that
+// hit the right edge must be scanned as one logical line (logicalLineAt), with
+// ranges mapped back to (row, column) cells (hitToRange). The fake buffer is
+// built from row strings: a '\u0000' stands for an empty cell, and a char in
+// `wide` is double-width (followed by a width-0 cell, as xterm lays it out).
+function fakeBuffer(rows, cols, wrapped = [], wide = '') {
+  const lines = rows.map((str, r) => {
+    const cells = [];
+    for (const ch of str) {
+      const w = wide.includes(ch) ? 2 : 1;
+      cells.push({ getChars: () => (ch === '\u0000' ? '' : ch), getWidth: () => w });
+      if (w === 2) cells.push({ getChars: () => '', getWidth: () => 0 });
+    }
+    while (cells.length < cols) cells.push({ getChars: () => '', getWidth: () => 1 });
+    return { isWrapped: wrapped.includes(r), length: cols, getCell: (x) => cells[x] };
+  });
+  return { getLine: (i) => lines[i] };
+}
+{
+  const check = (name, ok, detail) => {
+    if (!ok) {
+      failed++;
+      console.error(`  FAIL wrap: ${name}${detail ? `\n       ${detail}` : ''}`);
+    }
+  };
+  const full = '/home/user/very/long/path/file.txt';
+  const c2 = 12;
+  const b2 = fakeBuffer([full.slice(0, c2), full.slice(c2, 2 * c2), full.slice(2 * c2)], c2, [1, 2]);
+  const l0 = logicalLineAt(b2, 0);
+  check('joined text from row 0', l0.text === full, JSON.stringify(l0.text));
+  const l2 = logicalLineAt(b2, 2);
+  check('joined text from last row', l2.text === full, JSON.stringify(l2.text));
+  const l1 = logicalLineAt(b2, 1);
+  check('joined text from middle row', l1.text === full, JSON.stringify(l1.text));
+  const hits = findPathsInLine(l0.text);
+  check('single hit', hits.length === 1 && hits[0].text === full, JSON.stringify(hits));
+  const rng = hitToRange(l0.cells, hits[0].start, hits[0].end);
+  check(
+    'range spans rows',
+    rng.start.x === 1 && rng.start.y === 1 && rng.end.y === 3 && rng.end.x === full.length - 2 * c2,
+    JSON.stringify(rng)
+  );
+
+  // Two-row case: the path begins on row 0 after a prefix.
+  const b3 = fakeBuffer(['x /home/user/very/long/pa', 'th/file.txt'], 25, [1]);
+  const j3 = logicalLineAt(b3, 1);
+  check('two-row join', j3.text === 'x /home/user/very/long/path/file.txt', JSON.stringify(j3.text));
+  const h3 = findPathsInLine(j3.text)[0];
+  const r3 = hitToRange(j3.cells, h3.start, h3.end);
+  check('two-row range', r3.start.x === 3 && r3.start.y === 1 && r3.end.y === 2 && r3.end.x === 11, JSON.stringify(r3));
+
+  // A path with a space wrapped exactly at the space: the ' ' is a real cell
+  // filling the last column, so it must survive the join.
+  const sp = fakeBuffer(['/Users/me/My ', 'Docs/a.txt'], 13, [1]);
+  const js = logicalLineAt(sp, 0);
+  check('space at wrap kept', js.text === '/Users/me/My Docs/a.txt', JSON.stringify(js.text));
+  const hs = findPathsInLine(js.text)[0];
+  const cs = pathExtensionCandidates(js.text, hs);
+  check(
+    'spaced candidate',
+    cs.some((c) => c.text === '/Users/me/My Docs/a.txt' && c.end === js.text.length),
+    JSON.stringify(cs)
+  );
+
+  // A row that is not a continuation is a different line.
+  const nw = fakeBuffer(['/tmp/a', '/tmp/b'], 10, []);
+  check('unwrapped row not joined', logicalLineAt(nw, 0).text === '/tmp/a' && logicalLineAt(nw, 1).text === '/tmp/b');
+  const nw2 = fakeBuffer(['/tmp/aaaa', 'bbb', 'ccc'], 9, [1]);
+  check('stops at next unwrapped row', logicalLineAt(nw2, 0).text === '/tmp/aaaabbb' && logicalLineAt(nw2, 2).text === 'ccc');
+
+  // Wide characters: columns come from cells, and the blank cell xterm leaves
+  // at the end of a row (the wide char did not fit) is dropped at the wrap.
+  const wd = fakeBuffer(['あ /tmp/ab\u0000', 'cd/e.txt'], 10, [1], 'あ');
+  const jw = logicalLineAt(wd, 0);
+  check('wide join', jw.text === 'あ /tmp/abcd/e.txt', JSON.stringify(jw.text));
+  const hw = findPathsInLine(jw.text)[0];
+  check('wide hit start column', jw.cells[hw.start].x === 3 && jw.cells[hw.start].y === 0, JSON.stringify(jw.cells[hw.start]));
+  const rw = hitToRange(jw.cells, hw.start, hw.end);
+  check('wide range', rw.start.x === 4 && rw.start.y === 1 && rw.end.y === 2 && rw.end.x === 8, JSON.stringify(rw));
+  const wideCell = jw.cells[0];
+  check('wide cell width', wideCell.x === 0 && wideCell.w === 2);
+
+  // maxRows caps the walk but always includes the queried row.
+  const many = fakeBuffer(Array.from({ length: 10 }, (_, i) => String(i)), 1, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const capped = logicalLineAt(many, 5, 4);
+  check('maxRows cap', capped.text.length === 4 && capped.cells.some((c) => c.y === 5), JSON.stringify(capped.text));
+  const cappedTop = logicalLineAt(many, 0, 4);
+  check('maxRows cap at top', cappedTop.text === '0123', JSON.stringify(cappedTop.text));
+  const cappedEnd = logicalLineAt(many, 9, 4);
+  check('maxRows cap at bottom', cappedEnd.text === '6789', JSON.stringify(cappedEnd.text));
 }
 
 if (failed) {
