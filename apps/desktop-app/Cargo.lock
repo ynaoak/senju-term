@@ -4519,7 +4519,7 @@ dependencies = [
 
 [[package]]
 name = "senju-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "senju-term"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "dirs",

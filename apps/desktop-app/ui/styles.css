@@ -1291,10 +1291,12 @@ body.col-resizing .pane-body { pointer-events: none; user-select: none; }
   user-select: none;
 }
 .wf-tree-row:hover { background: var(--bg-panel); }
+/* Selection tints the whole row. No left accent bar: an inset bar on a rounded
+   row bends into a curved sliver at the corners, which reads as a glitch. */
 .wf-tree-row.selected {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
+.wf-tree-row.selected .wf-tree-name { font-weight: 600; }
 .wf-tree-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .wf-tree-row > .ico { width: 15px; height: 15px; color: var(--accent); }
 .wf-tree-row[data-key="all"] > .ico, .wf-tree-row[data-key="none"] > .ico { color: var(--text-dim); }
